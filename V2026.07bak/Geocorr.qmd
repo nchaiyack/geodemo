@@ -1,0 +1,583 @@
+---
+title: "Geocorr"
+author: "Nick C"
+date: last-modified
+date-format: "YYYY-MM-DD"
+format:
+    html:
+      toc: true
+      number-sections: false
+      toc-depth: 2
+      back-to-top-navigation: true
+      code-overflow: wrap
+      self-contained: true
+editor: visual
+---
+
+::: callout-note
+**Purpose**: boilerplate for (a) computing crosswalks between different geogrpahical units, and (b) estimating counts associated with a set of geographies, based on counts of an overlapping set of geographies.
+
+Specifically, `geocorr` (name is no coincidence) finds sets of intersections between two Simple Features geometry collections. It additionally twice commputes proportion of overlapping area (with respect to both overlapping geographi units), as well as population-weighted proportions of overlapping areas.
+:::
+
+# Configuration knobs...
+
+```{r}
+RUN.EXAMPLES <- TRUE
+EXAMPLES.DIR <- "/Volumes/CrossOS/Scratch/Geo-Demo Utilities/V2026.07bak/Example Datasets/"
+EXAMPLES.OUTPUT.DIR <- "/Volumes/CrossOS/Scratch/Geo-Demo Utilities/V2026.07bak/"
+```
+
+## Additionally, the example requires access to our existing ACS Margins of Error datatype script:
+
+And, importantly, don't forget to make sure you have access to the ACS MOE datatype notebook below:
+
+```{r}
+ACS.MOE.SCRIPT.PATH <- "/Volumes/CrossOS/Scratch/Geo-Demo Utilities/V2026.07bak/ACS Margins of Error.qmd"
+```
+
+```{r}
+if(RUN.EXAMPLES) {
+  # Some very hacky code to extract R source from the Quarto document,
+  # and then run it;
+  library(quarto)
+  random.string <- as.character(round(runif(1, 0, 1), 5))
+  acs.moe.r.src <-
+    qmd_to_r_script(
+      ACS.MOE.SCRIPT.PATH,
+      script =
+        paste0(EXAMPLES.OUTPUT.DIR, "temp_", random.string, "_acs.moe.R"))
+  source(paste0(EXAMPLES.OUTPUT.DIR, "temp_", random.string, "_acs.moe.R"))
+}
+```
+
+## Okay, continue.
+
+```{r}
+library(tidyverse)
+library(janitor)
+library(sf)
+library(rlang)
+library(cli)
+library(stringr)
+library(readxl)
+```
+
+```{r fun-clean.sf.for.intersection}
+# Utility function for polygon repair...
+clean.sf.for.intersection <- function(
+    x,
+    remove.empties = TRUE,
+    on.dimension.change = c("warn", "error", "allow"),
+    # Knobs for each engine; you don't need to touch this by default;
+    .s2.snap = c("identity", "precision"),
+    .s2.snap.precision = 1e7,
+    .s2.split.crossing.edges = TRUE,
+    .geos.method = c("valid_structure", "valid_linework"),
+    .geos.keep.collapsed = TRUE
+) {
+  # Setup, argument checking...
+  on.dimension.change <- match.arg(on.dimension.change)
+  .s2.snap <- match.arg(.s2.snap)
+  .geos.method <- match.arg(.geos.method)
+  
+  if (!inherits(x, "sf")) {
+    cli::cli_abort("{.arg x} must be an {.cls sf} object.")
+  }
+  
+  if (is.na(st_crs(x))) {
+    cli::cli_abort(
+      list(
+        "{.arg x} must have a non-missing CRS to decide how to perform area."
+      )
+    )
+  }
+  
+  # Set which engine to repair in...
+  engine <- if (st_is_longlat(x) && sf_use_s2()) "S2" else "GEOS"
+  cli::cli_alert_info("Calling `st_make_valid` with engine {engine}.")
+  
+  # Okay, now actual cleanup (in both geometry engines)
+  geometry.before <- st_geometry(x)
+  type.before <- st_geometry_type(geometry.before, by_geometry = TRUE)
+  dimension.before <- st_dimension(geometry.before)
+  valid.before <- st_is_valid(
+    geometry.before, NA_on_exception = TRUE
+  )
+  
+  invalid.idx <- which(is.na(valid.before) | !valid.before)
+  
+  if (length(invalid.idx) == 0) {
+    return(x %>% filter(!st_is_empty(geometry)))
+  }
+  
+  geometry.to.repair <- geometry.before[invalid.idx]
+  
+  if (engine == "S2") {
+    # Repair under s2;
+    snap.function <- switch(
+      .s2.snap,
+      identity = s2::s2_snap_identity(),
+      precision = s2::s2_snap_precision(.s2.snap.precision)
+    )
+    
+    repaired <- st_make_valid(
+      geometry.to.repair,
+      s2_options = s2::s2_options(
+        snap = snap.function,
+        split_crossing_edges = .s2.split.crossing.edges
+      )
+    )
+  } else {
+    # Repair under GEOS;
+    repaired <- st_make_valid(
+      geometry.to.repair,
+      geos_method = .geos.method,
+      geos_keep_collapsed = .geos.keep.collapsed
+    )
+  }
+  
+  geometry.after <- geometry.before; geometry.after[invalid.idx] <- repaired
+  st_geometry(x) <- geometry.after
+  
+  # Check results to see whether st_is_valid;
+  valid.after <- st_is_valid(x, NA_on_exception = TRUE)
+  still.invalid <- which(is.na(valid.after) | !valid.after)
+  
+  if (length(still.invalid) > 0) {
+    reasons <- st_is_valid(x[still.invalid, ], reason = TRUE)
+    
+    cli::cli_abort(c(
+      "Geometry repair did not produce a fully valid collection.",
+      "x" = "{length(still.invalid)} geometr{?y/ies} remain invalid.",
+      "i" = "First affected row: {still.invalid[[1]]}.",
+      "i" = "Reason: {reasons[[1]]}."
+    ))
+  }
+  
+  # Filter empties;
+  if(remove.empties) {
+      x <- x %>% filter(!st_is_empty(geometry))
+  }
+  
+  # Check results to see whether repairs result in degeneration;
+  type.after <- st_geometry_type(x, by_geometry = TRUE)
+  dimension.after <- st_dimension(x)
+  dimension.changed <-
+    which(dimension.before != dimension.after |
+            xor(is.na(dimension.before), is.na(dimension.after)))
+  
+  if (length(dimension.changed) > 0) {
+    switch(
+      on.dimension.change,
+      error = cli::cli_abort("{length(dimension.changed)} geometr{?y/ies} changed dimension during repair."),
+      warn = cli::cli_warn("{length(dimension.changed)} geometr{?y/ies} changed dimension during repair."),
+      allow = NULL
+    )
+  }
+  
+ x
+}
+```
+
+```{r fun-geocorr-checkarg}
+# Check individual arguments to `tinygeocorr`;
+.check.tinygeocorr.arg <- function(
+    x,
+    arg = rlang::caller_arg(x),
+    call = rlang::caller_env()
+) {
+  
+  if (!inherits(x, "sf")) {
+    cli::cli_abort(
+      "{.arg {arg}} must be an {.cls sf} object.",
+      call = call
+    )
+  }
+  
+  geometry.types <- as.character(
+    st_geometry_type(x, by_geometry = TRUE)
+  )
+  
+  if (any(!geometry.types %in% c("POLYGON", "MULTIPOLYGON"))) {
+    unexpected.types <- unique(
+      geometry.types[!geometry.types %in% c("POLYGON", "MULTIPOLYGON")]
+    )
+    
+    cli::cli_abort(
+      c(
+        "{.arg {arg}} must contain only polygonal geometries.",
+        "x" = "Found unexpected type{?s}: {.val {unexpected.types}}.",
+        "i" = "Consider using `st_geometry_type` to check yourself."
+      ),
+      call = call
+    )
+  }
+  
+  if (any(st_is_empty(x))) {
+    empty.count <- sum(st_is_empty(x))
+    
+    cli::cli_abort(
+      "{.arg {arg}} contains {empty.count} empty geometr{?y/ies}.",
+      "i" = "Consider using `st_geometry_type` to check yourself.",
+      call = call
+    )
+  }
+  
+  invisible(x)
+}
+```
+
+```{r fun-geocorr-clean}
+.prepare.intersection.output <- function(
+    intersection.output,
+    minimum.intersection.area,
+    quiet = FALSE,
+    # Ignroe these...
+    arg = rlang::caller_arg(intersection.output),
+    call = rlang::caller_env()
+) {
+  # Check that "minimum.intersection.area" is a tagged-unit
+  # type of dimension 2;
+  if (!inherits(minimum.intersection.area, "units")) {
+    cli::cli_abort(
+      "{.arg minimum.intersection.area} must be a unit value.",
+      call = call
+    )
+  }
+   
+  # Validate dimensional compatibility without replacing minimum.area.
+  scratch <- minimum.intersection.area
+  tryCatch(
+    units::set_units(scratch, "m^2", mode = "standard"),
+    error = function(cnd) {
+      cli::cli_abort(
+        "{.arg minimum.intersection.area} must be an area quantity.",
+        parent = cnd, call = call
+      )
+    }
+  )
+  
+  # Remove non-polygonal intersections;
+  geometry.types <- as.character(
+    st_geometry_type(intersection.output, by_geometry = TRUE)
+  )
+  
+  permitted.types <- c("POLYGON", "MULTIPOLYGON")
+  polygonal <- geometry.types %in% permitted.types
+  
+  intersection.output <-
+    intersection.output[polygonal,]
+  
+  if (sum(!polygonal) > 0L && !quiet) {
+    cli::cli_inform(
+      "{sum(!polygonal)} non-polygonal geometr{?y/ies} {?was/were} removed."
+    )
+  }
+  
+  # Remove empty intersections.
+  dimensions <- st_dimension(intersection.output)
+  areal <- !st_is_empty(intersection.output) & !is.na(dimensions) & dimensions == 2
+  intersection.output <- intersection.output[areal, ]
+  if (sum(!areal) > 0L && !quiet) {
+    cli::cli_inform(
+      "{sum(!areal)} empty intersection{?s} {?was/were} removed."
+    )
+  }
+  
+  ## Remove intersections with too-small areas (rather than simply empty);
+  below.minimum <- st_area(intersection.output) < minimum.intersection.area
+  intersection.output <- intersection.output[!below.minimum, ]
+  
+  if (sum(below.minimum) > 0L && !quiet) {
+    cli::cli_inform(
+        "{sum(!below.minimum)} intersection{?s} below {format(minimum.intersection.area)} {?was/were} removed."
+    )
+  }
+    
+  intersection.output
+}
+```
+
+```{r fun-geocorr}
+tinygeocorr <- function(
+    x.sf, y.sf,
+    x.prefix = "x", y.prefix = "y",
+    output.area.var = "intersection.area",
+    # Optional population data allocation factors;
+    compute.pop.factors = FALSE,
+    x.pop.var = NA, y.pop.var = NA,
+    # Advanced knobs and switches,
+    clean.output = TRUE,
+    clean.minimum.area = units::set_units(1, "m^2"),
+    .check.args = TRUE # This is for internal use!
+  ) {
+    # ARGUMENT CHECKING: individual argument validity;
+    .check.tinygeocorr.arg(x.sf)
+    .check.tinygeocorr.arg(y.sf)
+  
+    # ARGUMENT CHECKING: input CRS identical?
+    if(st_crs(x.sf) != st_crs(y.sf)) {
+      cli::cli_abort(
+        list(
+           "{.arg x.sf} and {.arg y.sf} must have the same CRS (st_crs(..)).",
+          "i" = "Consider using st_transform to project the CRS of one to match the other."
+        ),
+        call = rlang::caller_env()
+      )
+    }
+    
+    # Okay. let's begin. Set up 'denominator' area/population variables;
+    x.sf <- x.sf %>% mutate(
+      ...x.area = st_area(geometry)
+    )
+    y.sf <- y.sf %>% mutate(
+      ...y.area = st_area(geometry)
+    )
+    
+    # Intersect;
+    intersection.engine <-
+      if (isTRUE(st_is_longlat(x.sf)) && sf_use_s2())
+        "S2" else "GEOS"
+
+    cli::cli_alert_info(
+      "Calling `st_intersection()` with engine {intersection.engine}."
+    )
+    
+    intersection.sf <- st_intersection(
+      x.sf, y.sf
+    ) %>% mutate(
+      ...intersection.area = st_area(geometry)
+    ) %>% mutate(
+      ...x.to.y.area.factor = ...intersection.area/...x.area,
+      ...y.to.x.area.factor = ...intersection.area/...y.area
+    )
+    
+    # If specified, clean up output;
+    if(clean.output) {
+      intersection.sf <- .prepare.intersection.output(
+        intersection.sf, clean.minimum.area
+      )
+    }
+    
+    # Finally, rename our generic variables to
+    # ones that start with user-specified prefixes:
+    intersection.sf <- intersection.sf %>%
+      rename(
+        "{output.area.var}" := ...intersection.area,
+        "{x.prefix}.area" := ...x.area,
+        "{y.prefix}.area" := ...y.area,
+        "{x.prefix}.to.{y.prefix}.area.factor" :=
+          ...x.to.y.area.factor,
+        "{y.prefix}.to.{x.prefix}.area.factor" :=
+          ...y.to.x.area.factor
+      )
+    
+    # And we're done!
+    intersection.sf
+}
+```
+
+#```{r}
+
+tinygeocorr.population <- function(
+    x.sf, y.sf,
+    x.prefix = "x", y.prefix = "y",
+    output.area.var = "intersection.area",
+    # Population allocation factors;
+    pop.sf, pop.var,
+    output.popn.var = "intersection.popn",
+    # Advanced knobs and switches,
+    clean.output = TRUE,
+    clean.minimum.area = units::set_units(1, "m^2")
+  ) {
+  # Check arguments here; we will tell `tinygeocorr` not to do so;
+  .check.tinygeocorr.arg(x.sf)
+  .check.tinygeocorr.arg(y.sf)
+  .check.tinygeocorr.arg(pop.sf)
+  
+  # First, obtain a bounding box for all three geographies:
+  sf_bbox %>% st_as_sfc
+  
+  # x.sf areas...
+  x.sf.working <- x.sf %>% mutate(...row.id = 1:nrow(x.sf))
+  x.pop.info <- tinygeocorr(
+    x.sf.working, pop.sf,
+    x.prefix = x.prefix, y.prefix = "pop",
+    output.area.var = "pop.sf.intsn",
+    # Advanced knobs and switches,
+    clean.output = clean.output,
+    clean.minimum.area = clean.minimum.area
+  )
+  x.pop.info %>% group_by()
+  
+  # Then, with some algebra, we can simply intersect these two together.
+}
+```
+
+## Extended example: NTA 2020-MODZCTA 2020 crosswalks
+
+```{r}
+cli_alert_warning("We have excluded out the synthetic '99999' MODZCTA from any crosswalk-related computations.")
+
+# Load MODZCTA and NTA20 shapefiles;
+if(RUN.EXAMPLES) {
+  library(tidycensus)
+  modzcta.sf <- st_read(
+    EXAMPLES.DIR %>% paste0("MODZCTA.geojson")
+  ) %>% st_make_valid() %>%
+    rename(modzcta = GEOCODE) %>%
+    select(modzcta, geometry) %>%
+    filter(modzcta != 99999)
+  
+  nta20.sf <- st_read(
+    EXAMPLES.DIR %>% paste0("NTA_2020.geojson")
+  ) %>% st_make_valid() %>%
+    rename(nta20 = NTA2020) %>% select(nta20, geometry)
+}
+```
+
+```{r}
+# Calculate NTA20 population counts from census tract counts
+if(RUN.EXAMPLES) {
+  nta20.ctract.xwalk <- read_xlsx(
+    EXAMPLES.DIR %>% paste0("nyc2020census_tract_nta_cdta_relationships.xlsx")
+  ) %>% mutate(
+    .keep = "none",
+    ct.geoid = GEOID,
+    nta20 = NTACode
+  )
+
+  ny.ct.popn <- get_acs(
+    geography = "tract",
+    variables = c("B01001A_001"), # The variable "Estimate!!Total:"
+    state = "NY",
+    year = 2024,
+    moe_level = 90
+  )
+
+  nta20.total.pop <-
+    nta20.ctract.xwalk %>%
+      left_join(
+        ny.ct.popn %>% select(GEOID, estimate, moe),
+        join_by(ct.geoid == GEOID)
+      ) %>%
+      mutate(
+        .keep = "unused",
+        total = acs.est(estimate, moe)
+      ) %>%
+      group_by(nta20) %>%
+      summarize(
+        total = sum.acs.est(total)
+      ) %>%
+      unpack.acs.est.col(total)
+  
+  nta20.with.pop.sf <-
+    nta20.sf %>%
+    left_join(
+      nta20.total.pop,
+      join_by(nta20)
+    )
+}
+```
+
+```{r}
+# Separately, calculate MODZCTA counts from ZCTA counts:
+
+if(RUN.EXAMPLES) {
+  modzcta.zcta.xwalk  <- read_csv(
+    EXAMPLES.DIR %>% paste0("zip_zcta_boro.csv"),
+    col_types = list(modzcta20 = "c", zcta20 = "c")
+  ) %>% select(
+    zcta20, modzcta20
+  ) %>% rename(zcta = zcta20, modzcta = modzcta20)
+  
+   ny.zcta.popn <- get_acs(
+    geography = "zcta",
+    variables = c("B01001A_001"), # The variable "Estimate!!Total:",
+    year = 2024,
+    moe_level = 90
+  ) %>% filter(
+    GEOID %in% (modzcta.zcta.xwalk %>% pull(zcta))
+  ) %>% select(GEOID, estimate, moe)
+   
+   modzcta.total.pop <- modzcta.zcta.xwalk %>%
+     left_join(
+       ny.zcta.popn,
+       join_by(zcta == GEOID)
+     ) %>%
+     mutate(
+       .keep = "unused",
+       total = acs.est(estimate, moe)
+     ) %>%
+     group_by(modzcta) %>%
+     summarize(total = sum.acs.est(total)) %>%
+      unpack.acs.est.col(total)
+
+   modzcta.with.pop.sf <- 
+     modzcta.sf %>%
+     mutate(modzcta = as.character(modzcta)) %>%
+     left_join(
+       modzcta.total.pop,
+       join_by(modzcta)
+     )
+}
+```
+
+```{r}
+# Finally, `tinygeocorr`!
+# We'll run a few diagnostics afterwards just to make sure
+# that allocation factors work as allocation factors should...
+if(RUN.EXAMPLES) {
+  nta20.modzcta.geocorr <- tinygeocorr(
+    nta20.with.pop.sf %>% rename(
+      nta20.pop = est.total
+    ) %>% clean.sf.for.intersection(),
+    modzcta.with.pop.sf %>% rename(
+      modzcta.pop = est.total
+    ) %>% clean.sf.for.intersection(),
+    x.prefix = "nta20", y.prefix = "modzcta",
+    compute.pop.factors = TRUE,
+    x.pop.var = "nta20.pop", y.pop.var = "modzcta.pop"
+  )
+  
+  # Summing up all NTA20-side allocation factors;
+  # none should be > 1 (period), or be << 1.
+  nta20.modzcta.geocorr %>% tibble() %>%
+    group_by(nta20) %>%
+    summarize(
+      sum.area.factor = sum(nta20.to.modzcta.area.factor),
+      sum.popn.factor = sum(nta20.to.modzcta.popn.factor)
+    ) %>% summary
+  
+  # Similarly for MODZCTA-side allocation factors.
+  nta20.modzcta.geocorr %>% tibble() %>%
+    group_by(modzcta) %>%
+    summarize(
+      sum.area.factor = sum(modzcta.to.nta20.area.factor),
+      sum.popn.factor = sum(modzcta.to.nta20.popn.factor)
+    ) %>% summary
+  
+  
+  # And write our output crosswalk.
+  st_write(
+    nta20.modzcta.geocorr,
+    EXAMPLES.OUTPUT.DIR %>% paste0("nta20.modzcta.geocorr.geojson"),
+    append = FALSE
+  )
+}
+```
+
+```{r}
+
+```
+
+```{r}
+# Some checkerboard plots:
+ggplot(nta20.modzcta.geocorr) +
+  geom_sf(aes(fill = (modzcta %>% as.numeric) %% 2)) +
+  theme(legend.position = "none")
+ggplot(nta20.modzcta.geocorr) +
+  geom_sf(aes(fill = (str_sub(nta20, start = -1) %>% as.numeric) %% 2)) +
+  theme(legend.position = "none")
+```

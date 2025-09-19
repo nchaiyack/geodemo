@@ -1,0 +1,21 @@
+Package: geodemo.v2025.09
+Title: Geodemo_v2025_09
+Version: 2025.09
+Authors@R: 
+    person("Nick", "Chaiyachakorn", , "chaiyach@ohsu.edu", role = c("aut", "cre"))
+Description: Various utilities for geographical and demographic tasks.
+License: MIT + file LICENSE
+Imports: 
+    dplyr,
+    magrittr,
+    methods,
+    purrr,
+    rlang,
+    tibble,
+    tidycensus
+Suggests: 
+    tidyverse
+Config/fusen/version: 0.7.2
+Encoding: UTF-8
+Roxygen: list(markdown = TRUE)
+RoxygenNote: 8.0.0

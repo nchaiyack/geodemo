@@ -1,0 +1,486 @@
+---
+title: "`geo-demo-utilities` Flat File"
+date: 2025/09/23
+output: html_document
+editor_options: 
+  chunk_output_type: console
+---
+
+```{=html}
+<!-- 
+DO NOT KNIT THIS RMD file. Instead, run the cell below (tag "description"),
+and then the `inflate` call at the end (tagged "development-inflate").
+-->
+```
+
+```{r description, eval=FALSE}
+# Describe your package
+fusen::fill_description(
+  overwrite = TRUE,
+  pkg = here::here(),
+  fields = list(
+    Title = "geodemo_v2025_09",
+    Version = "2025.09",
+    Description = "Various utilities for geographical and demographic tasks. Currently includes (a) `ACS.Est`: an S4 class for American Community Survey (ACS) estimates with operations that propagate margins of error, and autovectorize for use in tables, and (b) `tinygeocorr`: a routine that creates crosswalks for overlapping `sf` geography sets, and calculates data allocation factors by area (population TBD.) The name is of course an homage to MCDC's Geocorr."
+    `Authors@R` = c(
+      person("Nick", "Chaiyachakorn", email = "chaiyach@ohsu.edu@", role = c("aut", "cre"))
+    ),
+    Imports = "methods, tidyverse, sf, tidycensus, rlang"
+  )
+)
+# Define License with use_*_license()
+usethis::use_mit_license("Nick Chaiyachakorn")
+```
+
+## `ACS.Est`: Tag ACS Estimates with Auto-Propagating Margins of Error
+
+### Constructors and vectorizing accessors:
+
+```{r fun-classdef}
+# Class definition;
+#' @import methods
+.acs.est.raw <- setClass("ACS.Est",
+                         representation(est = "numeric", moe = "numeric",
+                                        sig.level = "numeric"))
+.acs.est.single <- function(est, moe, sig.level = .90)
+  .acs.est.raw(est = est, moe = moe, sig.level = .90)
+```
+
+```{r fun-constructor}
+#' Construct one or many `ACS.Est` (ACS Estimate) instances
+#'
+#' The ACS (American Community Survey) Estimate S4 class packages Census totals
+#' that are provided with margins of error -- morally confidence intervals, although
+#' the theory is slightly different. By tagging ACS totals with their margin of
+#' error, we can define mathematical operators that propagate these margins of
+#' error. These can then be extracted with the usual S4 `slot accessors of the
+#' form `instance@slot`.
+#' 
+#' Additionally, the ACS Estimate class is designed to seamlessly work with
+#' individual values, as well as vectors of parameters -- making it work with
+#' tidy tabls as expected.
+#'
+#' @param est A number, or a numeric vectors of, ACS totals. Both `est` and `moe`
+#' must simultaneously be either numbers or vectors. Extract using `...@est`.
+#' @param moe One or a vector of Census-provided margin of error(s), based on 
+#' the type of `est`. Extract using `...@moe`.
+#' @param sig.level A number. The significance level of the ACS margin of error;
+#' by default, 90%. The function`tidycensus::getacs` can obtain 90%, 95%,
+#' and 99% margins of error.
+#' @return One or a vector of S4 `ACS.Est` instances with slots
+#' `est` and `moe`.
+#' @importFrom tibble tibble
+#' @importFrom dplyr mutate
+#' @importFrom rlang is_scalar_vector
+#' @export
+#' @examples
+#' library(tidyverse)
+#' 
+#' acs.est(100, 1)
+#' 
+#' acs.est(c(100, 200, 300), c(1, 2, 3), sig.level = .99)
+#' 
+#' # Construct columns of `ACS.Est` instances, and remove the input columns.
+#' # Implemented in `unpack.acs.est.col`.
+#' tibble::tibble(
+#'    estimates = c(4, 5, 6),
+#'    moes = c(.1, .2, .3)
+#' ) %>%
+#' dplyr::mutate(
+#'    .keep = "unused",
+#'    estimates = acs.est(estimates, moes)
+#' )
+acs.est <- function(est, moe, sig.level = .90) {
+  if(rlang::is_scalar_vector(est) &
+     rlang::is_scalar_vector(moe)) {
+    .acs.est.single(est, moe)
+  } else {
+    fn <- Vectorize(.acs.est.single)
+    fn(est, moe)
+  }
+}
+```
+
+```{r fun-extractor}
+#' Given a `dplyr`-compatible table with a column of `ACS.Est` objects, replace
+#' the column with automatically named estimate and MOE columns.
+#' 
+#' Note that I cannot guarantee that this will work with all `dplyr` compatible
+#' table types -- for example, `dbplyr` will not know how to translate this
+#' implementation to SQL.
+#' 
+#' @param tbl A `dplyr` compatible table
+#' @param acs.est.col.var Unquoted name of the colum with `ACS.Est` objects.
+#' @returns Tibble with the column of `ACS.Est` objects removed; replaced with
+#' columns `est.[original column]` and `moe.[original column]`.
+#' @importFrom magrittr %>%
+#' @importFrom dplyr rowwise mutate across ungroup
+#' @export
+#' @examples
+#' library(tidyverse)
+#' 
+#' tibble(ests = c(1, 2, 3), moes = c(.1, .2, .3)) %>%
+#' mutate(.keep = "unused", my.totals = acs.est(ests, moes)) %>%
+#' unpack.acs.est.col(my.totals)
+#' # The resulting table now only has the columns `est.my.total` and
+#' # `moe.my.total`.
+unpack.acs.est.col <- function(tbl, acs.est.col.var) {
+  tbl %>% dplyr::rowwise() %>%
+    dplyr::mutate(
+      .keep = "unused",
+      dplyr::across(
+        {{acs.est.col.var}}, list(est = \(e) e@est, moe = \(e) e@moe),
+        .names = "{.fn}.{.col}"
+      )
+    )%>%
+    dplyr::ungroup()
+}
+```
+
+```{r fun-utilities}
+#' Check whether a value is a single, unwrapped `ACS.Est` instance.
+#' 
+#' @param x Item to check; possibly an `ACS.Est` singleton.
+#' @returns TRUE or FALSE.
+#' @export
+is.scalar.acs.est <- function(x) {
+   "ACS.Est" == (x %>% class)
+}
+
+# Utility to manually vectorize a two-variable function in both varibles; that
+# is, if it is given non-vectors, it returns a non-vector; if it is given two
+# vectors of the same size, it returns a vector.
+vectorize.acs.est.fn.2 <- function(fn) {
+  function(x, y) {
+    if(is.scalar.acs.est(x) && is.scalar.acs.est(y)) {
+      fn(x, y)
+    } else {
+      Vectorize(fn, SIMPLIFY = FALSE)(x,y)
+    }
+  }
+}
+```
+
+### Operators
+
+```{r fun-operators}
+#' Sum a vector of `ACS.Est` items.
+#' 
+#' This function is meant to be use with `summarize`.
+#' In the context of a tibble,
+#' this sums columns, not rows; that is, you can write
+#' is, `... %>% summarize(grand.total %>% total.acs.est(totals))`,
+#' but *not* `... %>% mutate(total = total.acs.est(total1, total2, total3))`.
+#' 
+#' @param x Vector of `ACS.Est` items.
+#' @returns The vector of a single object `c(...[ACS.Est representing sum]...)`;
+#' it is wrapped like so to be compatible with `dplyr`'s `summarize` function.
+#' @importFrom purrr map_dbl
+#' @importFrom tidycensus moe_sum
+#' @export
+#' @examples
+#' library(tibble)
+#' library(dplyr)
+#' total.acs.est(acs.est(3, 4))
+#' total.acs.est(c(acs.est(3, 4), acs.est(5, 6)))
+#' 
+#' # In `dplyr`, do THIS:
+#' tibble::tibble(subtotals = c(acs.est(2, 3), acs.est(3, 4))) %>%
+#' dplyr::summarize(total = total.acs.est(subtotals))
+#' # ...but *not* THIS:
+#' # NO: tibble(total1 = c(acs.est(2, 3)), total2 = c(acs.est(3, 4))) %>%
+#' # NO: mutate(grand.total = total.acs.est(total1, total2))
+total.acs.est <- function(x) {
+  if(is.scalar.acs.est(x)) {
+    x
+  } else {
+    ests <- x %>% purrr::map_dbl(\(y) y@est)
+    moes <- x %>% purrr::map_dbl(\(y) y@moe)
+    c(acs.est(sum(ests), tidycensus::moe_sum(moes, ests)))
+  }
+}
+
+# Unvectorized version of sub;
+#' @import tidycensus
+.sub.acs.est <- function(x, y) {
+    acs.est(
+      x@est - y@est,
+      tidycensus::moe_sum(
+        moe = c(x@moe, y@moe),
+        c(x@est, y@est)
+      )
+    )
+}
+
+#' Subtract two `ACS.Est` items, or two vectors of `ACS.Est` items
+#' element-wise.
+#' 
+#' @param x An `ACS.Est` item, or a vector of `ACS.Est` items of the same length as `y`;
+#' @param y Another `ACS.Est` item, or a vector of `ACS.Est` items of the same length as `x`;
+#' @returns If `x` and `y` are `ACS.Est` objects, the difference; If `x` and `y` are vectors of the same length, then a vector of element-wise differences.
+#' @import tidycensus
+#' @export
+sub.acs.est <- vectorize.acs.est.fn.2(.sub.acs.est)
+
+#' @import tidycensus
+.prop.acs.est <- function(est1, est2) {
+  acs.est(
+    est1@est/est2@est,
+    tidycensus::moe_prop(est1@est, est2@est, est1@moe, est2@moe)
+  )
+}
+
+#' Compute the *proportion* of one `ACS.Est` item relative to another, or vectors of element-wise.
+#' 
+#' **Be careful:** we do mean that `prop.acs.est` is only mean
+#' to compute *proportions*, rather than *ratios* (via `ratio.acs.est`) 
+#' That is, we can compute proportions like:
+#' (e.g. `prop.acs.est(ppl.sixtyplus, ppl.total)`, where the
+#' numerator is a subset of the denominator,
+#' but not ratios representing two distinct sets.
+#' This is because the in a proportion, the numerator and
+#' denominator are correlated; we end up with less variance (i.e.
+#' smaller MOEs.). Don't leave precision on the table!
+#' 
+#' @param x An `ACS.Est` object representing a subset of `y`,  or a vector of with the same length as `y`.
+#' @param y Another `ACS.Est` object reprsenting a superset of `x`, or a vector of with the same length as `y`.
+#' @returns One or a vector of proportions; the proportions computed
+#' element-wise.
+#' @export
+#' @examples
+#' library(tibble)
+#' library(dplyr)
+#'
+#' # This is a proportion:
+#' tibble(
+#'   trial.arm = c(1, 2),
+#'   sleepless.nights = c(acs.est(2, 3), acs.est(3, 4)),
+#'   all.nights = c(acs.est(10, 11), acs.est(12, 13))
+#'  ) %>% mutate(
+#'   failure.rate = prop.acs.est(sleepless.nights, all.nights)
+#'  )
+#' # ...NOT this, a ratio..
+#' # NO: tibble(
+#' # NO:   trial.arm = c(1, 2),
+#' # NO:   n.throwingup = c(acs.est(2, 3), acs.est(3, 4)),
+#' # NO:   n.diarrhea = c(acs.est(10, 11), acs.est(12, 13))
+#' # NO: ) %>% mutate(
+#' # NO:  puke.to.diarrhea.ratio = prop.acs.est(n.throwingup, n.diarrhea)
+#' # NO: )
+prop.acs.est <- vectorize.acs.est.fn.2(.prop.acs.est)
+
+#' @import tidycensus
+.ratio.acs.est <- function(est1, est2) {
+  acs.est(
+    est1@est/est2@est,
+    tidycensus::moe_ratio(est1@est, est2@est, est1@moe, est2@moe)
+  )
+  
+}
+#' Compute the *ratio* of one `ACS.Est` item relative to another, or vectors of element-wise.
+#' 
+#' **Be careful:** we do mean that `ratio.acs.est` is only meant
+#' to compute *ratios*, rather than *proportions* (via `prop.acs.est`). Using this to compute proportions wrongly
+#' inflates margins of error.
+#' That is, we use this to compute ratios like
+#' `ratio.acs.est(n.green.egs, n.ham)`, where numerator and denominator
+#' count disjoint sets.
+#' 
+#' @param x An `ACS.Est` object representing a subset of `y`,  or a vector of with the same length as `y`.
+#' @param y Another `ACS.Est` object reprsenting a superset of `x`, or a vector of with the same length as `y`.
+#' @returns One or a vector of proportions; the proportions computed
+#' element-wise.
+#' @export
+#' @examples
+#' library(tibble)
+#' library(dplyr)
+#'
+#'
+#' # This is a ratio:
+#' tibble(
+#'   trial.arm = c(1, 2),
+#'   n.throwingup = c(acs.est(2, 3), acs.est(3, 4)),
+#'   n.diarrhea = c(acs.est(10, 11), acs.est(12, 13))
+#' ) %>%
+#' mutate(
+#'  puke.to.diarrhea.ratio = prop.acs.est(n.throwingup, n.diarrhea)
+#' )
+#' # ...this is a proportion:
+#' # NO: tibble(
+#' # NO:  trial.arm = c(1, 2),
+#' # NO:  sleepless.nights = c(acs.est(2, 3), acs.est(3, 4)),
+#' # NO:  all.nights = c(acs.est(10, 11), acs.est(12, 13))
+#' # NO: ) %>% mutate(
+#' # NO:  failure.rate = prop.acs.est(sleepless.nights, all.nights)
+#' # NO: )
+ratio.acs.est <- vectorize.acs.est.fn.2(.ratio.acs.est)
+```
+
+<!-- ## `tinygeocorr`: Crosswalk overlapping `sf` geography sets; compute data allocation factors -->
+
+<!-- We rely heavily on helper functions. The following applies some useful cleaning patterns relevant to crosswalking polygon geographies: -->
+
+<!-- ```{r fun-clean.sf.for.intersection} -->
+<!-- #' Fix common geometry issues that prevent the computation of intersections. -->
+<!-- #'  -->
+<!-- #' We have tested many real-world examples of collections of polygons with `tinygeocorr`; -->
+<!-- #' quite a few of them have required cleaning to make them "valid enough" for -->
+<!-- #' `st_intersection` to be commpatible with them. These steps vary based based -->
+<!-- #' on whether the geography uses a geodeti or 3-dimensional c CRS (i.e. standard WGS84) thus -->
+<!-- #' requiring GEOS, or the geography uses a planar coordinate system (and can -->
+<!-- #' use S2 instead). -->
+<!-- #'  -->
+<!-- #' @param x The simple feature to clean -->
+<!-- #' @param only.polygons A logical; if TRUE (default), remove all features that aren't  -->
+<!-- #' polygons/multipolygons, and of dimension 2 -->
+<!-- #' @param only.nonempty A logical; if TRUE (default), remove all empty geographies -->
+<!-- #' (in the strict Simple Features sense, rather than in terms of area) -->
+<!-- #' @param only.larger.than A `units` object compatible with `m^2` (i.e. represents -->
+<!-- #' an area). Filter any resulting objects with `st_area(...) <= only.larger.than.`. -->
+<!-- #' Note that this value will vary widely based on the scale of the geographic -->
+<!-- #' areas considered. In the order of a city, `1 m^2` has been useful. -->
+<!-- #' @param .s2.snap,.s2.snap.precision,.s2.split.crossing.edges,.geos.method,geos.keep.collapsed -->
+<!-- #' **You will likely not need to change or care about this.** These are options passed -->
+<!-- #' into `st_make_valid` depending on whether the S2 or GEOS backend is used. -->
+<!-- #' @returns A cleaned simple features object that with luck and after applying discretionary steps -->
+<!-- #' above, is valid enough for `sf_intersection` and `tinygeocorr`. -->
+<!-- #' @importFrom  -->
+<!-- #' @export -->
+<!-- #' @examples -->
+<!-- #' # You will, genuinely -->
+<!-- clean.sf.for.intersection <- function( -->
+<!--     x, -->
+<!--     only.polygons = TRUE, -->
+<!--     only.nonempty = TRUE, -->
+<!--     only.larger.than = NA, -->
+<!--     # Knobs for each engine; you don't need to touch this by default; -->
+<!--     .s2.snap = c("identity", "precision"), -->
+<!--     .s2.snap.precision = 1e7, -->
+<!--     .s2.split.crossing.edges = TRUE, -->
+<!--     .geos.method = c("valid_structure", "valid_linework"), -->
+<!--     .geos.keep.collapsed = TRUE -->
+<!-- ) { -->
+<!--   # Setup, argument checking... -->
+<!--   on.dimension.change <- match.arg(on.dimension.change) -->
+<!--   .s2.snap <- match.arg(.s2.snap) -->
+<!--   .geos.method <- match.arg(.geos.method) -->
+
+<!--   if (!inherits(x, "sf")) { -->
+<!--     cli::cli_abort("{.arg x} must be an {.cls sf} object.") -->
+<!--   } -->
+
+<!--   if (is.na(st_crs(x))) { -->
+<!--     cli::cli_abort( -->
+<!--       list( -->
+<!--         "{.arg x} must have a non-missing CRS to decide how to perform area." -->
+<!--       ) -->
+<!--     ) -->
+<!--   } -->
+
+<!--   # Set which engine to repair in... -->
+<!--   engine <- if (st_is_longlat(x) && sf_use_s2()) "S2" else "GEOS" -->
+<!--   cli::cli_alert_info("Calling `st_make_valid` with engine {engine}.") -->
+
+<!--   # Okay, now actual cleanup (in both geometry engines) -->
+<!--   geometry.before <- st_geometry(x) -->
+<!--   type.before <- st_geometry_type(geometry.before, by_geometry = TRUE) -->
+<!--   dimension.before <- st_dimension(geometry.before) -->
+<!--   valid.before <- st_is_valid( -->
+<!--     geometry.before, NA_on_exception = TRUE -->
+<!--   ) -->
+
+<!--   invalid.idx <- which(is.na(valid.before) | !valid.before) -->
+
+<!--   if (length(invalid.idx) == 0) { -->
+<!--     return(x %>% filter(!st_is_empty(geometry))) -->
+<!--   } -->
+
+<!--   geometry.to.repair <- geometry.before[invalid.idx] -->
+
+<!--   if (engine == "S2") { -->
+<!--     # Repair under s2; -->
+<!--     snap.function <- switch( -->
+<!--       .s2.snap, -->
+<!--       identity = s2::s2_snap_identity(), -->
+<!--       precision = s2::s2_snap_precision(.s2.snap.precision) -->
+<!--     ) -->
+
+<!--     repaired <- st_make_valid( -->
+<!--       geometry.to.repair, -->
+<!--       s2_options = s2::s2_options( -->
+<!--         snap = snap.function, -->
+<!--         split_crossing_edges = .s2.split.crossing.edges -->
+<!--       ) -->
+<!--     ) -->
+<!--   } else { -->
+<!--     # Repair under GEOS; -->
+<!--     repaired <- st_make_valid( -->
+<!--       geometry.to.repair, -->
+<!--       geos_method = .geos.method, -->
+<!--       geos_keep_collapsed = .geos.keep.collapsed -->
+<!--     ) -->
+<!--   } -->
+
+<!--   geometry.after <- geometry.before; geometry.after[invalid.idx] <- repaired -->
+<!--   st_geometry(x) <- geometry.after -->
+
+<!--   # Check results to see whether st_is_valid; -->
+<!--   valid.after <- st_is_valid(x, NA_on_exception = TRUE) -->
+<!--   still.invalid <- which(is.na(valid.after) | !valid.after) -->
+
+<!--   if (length(still.invalid) > 0) { -->
+<!--     reasons <- st_is_valid(x[still.invalid, ], reason = TRUE) -->
+
+<!--     cli::cli_abort(c( -->
+<!--       "Geometry repair did not produce a fully valid collection.", -->
+<!--       "x" = "{length(still.invalid)} geometr{?y/ies} remain invalid.", -->
+<!--       "i" = "First affected row: {still.invalid[[1]]}.", -->
+<!--       "i" = "Reason: {reasons[[1]]}." -->
+<!--     )) -->
+<!--   } -->
+
+<!--   # Filter empties; -->
+<!--   if(remove.empties) { -->
+<!--       x <- x %>% filter(!st_is_empty(geometry)) -->
+<!--   } -->
+
+<!--   # Check results to see whether repairs result in degeneration; -->
+<!--   type.after <- st_geometry_type(x, by_geometry = TRUE) -->
+<!--   dimension.after <- st_dimension(x) -->
+<!--   dimension.changed <- -->
+<!--     which(dimension.before != dimension.after | -->
+<!--             xor(is.na(dimension.before), is.na(dimension.after))) -->
+
+<!--   if (length(dimension.changed) > 0) { -->
+<!--     switch( -->
+<!--       on.dimension.change, -->
+<!--       error = cli::cli_abort("{length(dimension.changed)} geometr{?y/ies} changed dimension during repair."), -->
+<!--       warn = cli::cli_warn("{length(dimension.changed)} geometr{?y/ies} changed dimension during repair."), -->
+<!--       allow = NULL -->
+<!--     ) -->
+<!--   } -->
+
+<!--  x -->
+<!-- } -->
+<!-- ``` -->
+
+## Done!
+
+```{r development-inflate, eval=FALSE}
+# Execute in the console directly
+fusen::inflate(
+  flat_file = "dev/flat_main.Rmd", 
+  vignette_name = NA,
+  open_vignette = FALSE,
+  document = TRUE,
+  overwrite = TRUE,
+  update_params = TRUE
+)
+```
+
+```{=html}
+<!-- 
+- Verify your `"DESCRIPTION"` file has been updated
+- Verify your functions are in the `"R/"` directory
+-->
+```
